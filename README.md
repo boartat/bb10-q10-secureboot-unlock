@@ -1,20 +1,29 @@
-# BlackBerry Q10 Secure-Boot Unlock via a CRC-only NVRAM Factory Flag
+# BlackBerry Q10: a CRC-only NVRAM factory flag, and why it does **not** defeat OS-image signing
 
 **TL;DR** — On a BlackBerry Q10 (BB10, Qualcomm MSM8960) the secondary
-bootloader (SBL2) decides whether to enforce the OS image's ECC signature
-based on a single NVRAM *factory-mode* record. SBL2 trusts that record using
-**only a CRC32 integrity check — there is no cryptographic signature on it**.
-All signature / secure-record enforcement for NVRAM lives in the QNX
-user-space NVRAM manager, which only runs *after* SBL2. Therefore a process
-that can write the raw NVRAM partition (i.e. root) can set the factory flag
-with a valid CRC32, and SBL2 — running first — will honor it and boot an
-**unsigned OS image**. The unlock state is protected by a CRC, not by a
-signature or a hardware fuse.
+bootloader (SBL2) reads a *factory-mode* flag from NVRAM and protects that flag
+with **CRC32 only — there is no cryptographic signature on the NVRAM record**.
+A process that can write the raw NVRAM partition (i.e. root) can therefore flip
+the flag and make it persist. Setting it genuinely changes SBL2 behaviour: it
+**skips one (secondary) OS-image ECC check**.
 
-This repository documents the analysis and the mechanism. It was carried out
-on **my own device**, as legitimate reverse-engineering / security research.
-It deliberately contains **no NVRAM dumps, no keys, and no device
-identifiers** (see "What is intentionally not included").
+I originally concluded this was enough to boot an unsigned OS. **A live flash
+test proved that conclusion wrong.** SBL2 still rejected deliberately-modified
+OS images (red-LED boot failure) — both a minimal 1-byte body change and a
+change to the OS descriptor *type* field. The reason: SBL2 enforces a
+**primary image signature** — a certificate chain carrying an RSA/ECC signature
+over a hash of the OS body — in **every** boot mode, and the factory flag does
+**not** bypass that. Without the vendor's private signing key the signature
+cannot be regenerated, so any modification is rejected.
+
+So the honest result is a **negative** one: the CRC-only NVRAM factory flag is a
+real NVRAM-integrity weakness and disables a *secondary* check, but **by itself
+it does not let you boot a modified or unsigned OS.** Image signing holds.
+
+This repository documents the analysis, the live test, and the correction. It
+was carried out on **my own device**, as legitimate reverse-engineering /
+security research. It deliberately contains **no NVRAM dumps, no keys, and no
+device identifiers** (see "What is intentionally NOT included").
 
 > A Korean version of this document is in [`README.ko.md`](README.ko.md).
 
@@ -22,43 +31,34 @@ identifiers** (see "What is intentionally not included").
 
 `PBL → SBL1 → SBL2 → OS` (with TrustZone alongside). SBL2 is the
 RIM/BlackBerry-customized final loader. Before handing control to the OS it
-loads the OS image from the `os0`/`os1` eMMC regions and verifies the image's
-ECC signature against a public key embedded in SBL2.
+loads the OS image from the `os0`/`os1` eMMC regions and verifies it against
+public keys embedded in / chained to the device's root of trust.
 
-BB10 also has a *factory* boot mode intended for manufacturing. When active,
-SBL2 is permitted to load an OS image **without** passing signature
-verification.
+BB10 also has a *factory* boot mode intended for manufacturing, selected by an
+NVRAM flag. The question this repo set out to answer was: **what exactly does
+that flag change, and is it enough to boot an unsigned OS?**
 
-## The weakness
+## Part 1 — The real finding: a CRC-only NVRAM factory flag
 
-- The factory / accept-unsigned decision is **not a hardware fuse**. It is a
-  single NVRAM record (logical record 0 in SBL2's view; on-disk key
-  `0x20160100` on the analyzed device).
-- SBL2 treats the record as *unlocked* when its 4-byte value is in the range
+This part is correct and reproducible.
+
+- The factory-mode decision is **not a hardware fuse**. It is a single NVRAM
+  record (logical record 0 in SBL2's view; on-disk key `0x20160100` on the
+  analysed device).
+- SBL2 treats the record as *set* when its 4-byte value is in the range
   `0 < v ≤ 0x32 (50)` (a factory-mode remaining-boot-count semantic).
-  Default / absent / `0` / `0xFFFFFFFF` = locked.
+  Absent / `0` / `0xFFFFFFFF` = not set.
 - **SBL2 validates NVRAM records with CRC32 only. It performs no signature
   check on them.** The secure-records hash / signature logic
   (`getSecureRecordsHash`, `IsNvRecordSigned`, `NV_OSSTORE_SecureRecordsHash`,
   …) exists only in the QNX `nvram_resource_manager` user-space service, which
-  runs long after SBL2.
-- Because the factory flag is a mutable counter the firmware itself toggles,
-  it is necessarily *not* part of the signed secure-record set — so nothing
-  cryptographic protects it.
-- Consequently: anything that can write the raw NVRAM partition with a correct
-  CRC32 can flip SBL2's secure-boot policy.
+  runs long *after* SBL2. Because the factory flag is a mutable counter the
+  firmware itself toggles, it is necessarily *not* part of the signed
+  secure-record set.
+- Consequently anything that can write the raw NVRAM partition with a correct
+  CRC32 can set this flag and it will persist across reboots.
 
-## Analysis
-
-### 1. The accept-unsigned gate
-
-A small SBL2 routine reads NVRAM logical record 0 and returns "accept
-unsigned" iff the record is present, length 4, value `≠ 0xFFFFFFFF`, and
-`0 < value ≤ 0x32`. The *same* logical record is written by SBL2's own
-factory-mode setter (which stores `0x32`), confirming that read and write
-target one record.
-
-### 2. The controlling NVRAM record & on-disk format
+### On-disk record format
 
 NVRAM is stored as a 4 KiB-block log of `"NVRE"` records. Each small record is:
 
@@ -75,88 +75,152 @@ NVRAM is stored as a 4 KiB-block log of `"NVRE"` records. Each small record is:
 ```
 
 Both `w3` and `w7` are standard zlib CRC32 (poly `0xEDB88320`, init/xorout
-`0xFFFFFFFF`). This was verified by reproducing the stored CRCs of existing
-records bit-for-bit. For example `CRC32(00 00 00 00) = 0x2144DF1C`, which
-matches the stored `w3` of the locked factory record.
+`0xFFFFFFFF`), verified by reproducing existing stored CRCs bit-for-bit (e.g.
+`CRC32(00 00 00 00) = 0x2144DF1C`). Setting the flag is a 9-byte change within a
+single 4 KiB block: write value `0x00000032`, recompute `w3 = CRC32(value)`,
+recompute `w7 = CRC32(header)`.
 
-**Setting the flag** means: change the 4-byte value to `0x00000032`, recompute
-`w3 = CRC32(value)`, then recompute `w7 = CRC32(header)`. That is the entire
-"unlock write" — 9 bytes within a single 4 KiB block.
+This was applied to the device (full backup retained) and **confirmed to
+persist** across a cold power-cycle. So SBL2's factory-mode flag can indeed be
+set from root, permanently, with no signature required. That weakness is real.
 
-### 3. Static proof: the flag disables OS signature verification
+## Part 2 — What the flag actually does (and what it does not)
 
-Tracing SBL2's OS verify/load path:
+### What it does: skips the *secondary* OS ECC check
 
-1. The accept-unsigned gate returns non-zero when the factory flag is set.
-2. In the OS verify/load function, when the gate is non-zero SBL2 **skips the
-   region-verify-and-fallback loop** and calls the loader with a *skip-verify*
-   argument equal to the gate result.
-3. Inside the loader that argument is checked (`cmp r6, #0 ; bne …`). When it
-   is non-zero, the call to the OS **ECC signature verification** routine (log
-   string `"Verifying OS ECC"`, which drives the ECC primitive against the
-   embedded public key) is **branched around** — i.e. never executed.
+Tracing SBL2's OS verify/load path, when the factory flag is set SBL2 takes a
+different branch in the loader (`cmp r6, #0 ; bne …`, where `r6` carries the
+factory-mode value). On that branch the call to the OS **ECC verification**
+routine (log string `"Verifying OS ECC"`) is **branched around** — it is not
+executed. That part of the earlier static analysis is correct: this specific
+ECC check is skipped in factory mode.
 
-So with the factory flag set, SBL2 loads and boots the OS image **without**
-verifying its ECC signature. (Concrete function/offset references exist for the
-specific SBL2 build analyzed; they will differ across builds.)
+### What it does NOT do: it does not skip the *primary* image signature
 
-**Corollary:** on the accept-unsigned path SBL2 also skips the normal
-verify-failure fallback, so the loaded image must still be a valid, *bootable*
-image. The flag removes the *signature* requirement, not the requirement that
-the image actually runs.
+Before that branch is ever reached, SBL2 runs a **certificate-chain
+validation** of the image (a separate routine from the "Verifying OS ECC" one
+above). This runs in **both** factory and product boot modes, and it checks an
+RSA/ECC signature over a **hash of the OS image body**. The signature lives in
+the image's seal (a `QNXH-OS-1` trailer containing `QNXH` / `QNXL` / `QNX-`
+signature blocks). The factory flag does not bypass this check.
 
-## What was done (on an owned device)
+I missed this in the first pass because:
 
-- Read-only reverse engineering of the device's SBL2 (from a boot-partition
-  image) and of the QNX NVRAM-manager binaries.
-- Full decode and independent CRC verification of the NVRE record format
-  against the live store.
-- Constructed and offline-validated a 9-byte modification flipping the factory
-  flag `0 → 0x32` with both CRCs recomputed.
-- Applied the change to the device's NVRAM region (one 4 KiB block), with a
-  full backup retained.
-- Confirmed, via a cold power-cycle, that the value **persists** across reboot
-  and that the device still boots normally — i.e. its SBL2 is now in the
-  "accept unsigned OS" state.
-- Established, at the code level, that this flag bypasses SBL2's OS ECC
-  verification (section 3).
+1. I described the ECC-skip branch and concluded "signature verification is
+   disabled," without accounting for the *earlier*, always-run certificate
+   check.
+2. A Unicorn emulation of the certificate-validation routine appeared to
+   confirm the image was "accepted" identically for a stock and a modified
+   image — but that was a **false positive**: the stubs around the routine made
+   it return *before* the body-hash / signature step ran. The emulation never
+   exercised the cryptography. An emulation that returns "pass" without running
+   the crypto proves nothing.
 
-**Not yet demonstrated live:** actually booting a deliberately-unsigned OS
-image through SBL2. That requires modifying an `os*` region and carries a real
-bricking risk on a single device; the code path is proven statically.
+## Part 3 — The live test that settled it
+
+Two deliberately-modified, re-packaged OS images were flashed to the device
+(the vendor flasher's `--sign` only recomputes the container's final CRC word;
+it does **not** and cannot regenerate the cryptographic signature blocks):
+
+| Image | Body change | Container CRC | Result when booted |
+|-------|-------------|---------------|--------------------|
+| A | 1 byte flipped in the IFS body | recomputed, valid | **red-LED failure** |
+| B | OS descriptor *type* field changed (`4 → 6`) | recomputed, valid | **red-LED failure** |
+
+Both flashes themselves completed cleanly (signature-send + write all
+reported OK), with the factory flag set. On boot, **both red-LED-failed** —
+exactly like any unsigned image. A known-good, *unmodified* signed image on the
+same device, with the same factory flag, boots normally. The only difference
+between "boots" and "fails" is whether the OS body still matches its original
+signature.
+
+Image B is the decisive one. It was built specifically to pass the one extra
+gate (an OS-type check) that factory mode applies, and its container CRC was
+correct — yet it still failed, because changing the type field changed the OS
+body, which broke the primary signature that factory mode does not skip.
+
+**Conclusion:** the CRC-only NVRAM factory flag disables a secondary ECC check
+but **not** the primary image signature, so setting it does **not** enable
+booting a modified or unsigned OS on this device.
+
+## Part 4 — Why the signature can't just be regenerated
+
+The OS body is protected by asymmetric (public-key) signing:
+
+- **Signing happens once, at the vendor, with a private key** that never leaves
+  the vendor and is never on the device or the wire. The vendor hashes the OS
+  body and signs the hash; the signature ships inside the image.
+- **The device only ever verifies, with public keys**, rooted in a hardware
+  fuse (the OEM root public-key hash in QFPROM). Chain of trust: fused root hash
+  ← root certificate ← intermediate ← OS-body signature.
+- Changing one byte of the body changes its hash, so the signature no longer
+  verifies. Producing a new valid signature needs the private key, and deriving
+  the private key from the public key is the hardness assumption of RSA/ECC —
+  i.e. infeasible.
+
+That leaves only three theoretical ways past it, and none is available here:
+(1) obtain the vendor's private key — not possible; (2) replace the fused root
+public key — a one-way fuse write, out of scope and brick-prone; (3) find a bug
+in SBL2's own signature-verification code — the only legitimate remaining
+research avenue, and a hard one.
+
+## Part 5 — How this went (methodology & the lesson)
+
+The useful part of this project is the *shape* of the investigation, including
+the mistake:
+
+1. **Goal, from the device owner:** understand this phone's boot security well
+   enough to know whether a self-built OS could ever boot natively — on owned
+   hardware, evidence-first.
+2. **Discovery:** found the factory-mode decision is an NVRAM flag, not a fuse,
+   and that SBL2 trusts NVRAM records by CRC32 alone. Decoded the record format
+   and reproduced the CRCs. Set the flag from root; confirmed it persists.
+3. **Hypothesis:** "factory flag ⇒ SBL2 accepts an unsigned OS." Static tracing
+   of the ECC-skip branch seemed to support it.
+4. **Over-confidence from emulation:** a Unicorn model of the type/boot-mode
+   gate and of the certificate validator *appeared* to confirm a modified
+   (type-6) image would be accepted. It was a false positive — the crypto step
+   was stubbed out.
+5. **Ground-truth test:** built type-4 and then type-6 modified images, verified
+   each against the known-good image byte-for-byte (only the intended bytes
+   differed), re-verified the flash packaging, and flashed them. **Both
+   red-LED-failed.**
+6. **Correction:** the flag skips a secondary check only; the primary image
+   signature is enforced in all modes; the emulation had never exercised it.
+   Recovered the device to its known-good image.
+
+**The lesson:** on a signed-boot target, a static branch trace and an emulation
+that returns "accept" are *hypotheses*, not proof — especially when the
+emulation never runs the actual signature math. The device is the ground truth,
+and here it says: this flag does not defeat image signing.
 
 ## Scope & honest limitations
 
-- **Requires pre-existing root** (raw write access to the NVRAM partition).
-  This is therefore a secure-boot / defense-in-depth weakness — a way to defeat
-  image signing and gain an unlock/persistence from root — **not** a remote or
-  privilege-escalation exploit by itself.
-- **Confirmed on:** one BlackBerry Q10 (SQN100-3), Qualcomm MSM8960.
-- **Does it apply to all BB10 devices? Unclear, but plausible — stated
-  honestly:**
-  - The *mechanism* (a factory / accept-unsigned boot mode gated by NVRAM,
-    with SBL2 running before any OS-level NVRAM signature enforcement) is a
-    BB10 design trait and is not specific to one model.
-  - The specific *weakness* shown here — SBL2 trusting the factory record with
-    CRC32 only, no signature — is **confirmed only on this Q10's MSM8960
-    SBL2**.
-  - It is **plausible that other MSM8960-based BB10 devices, and possibly the
-    wider BB10 line, share it**, because they share the same SBL2 lineage and
-    NVRAM design. But this has **not been verified on any other model**, and
-    exact record keys, value semantics and SBL2 offsets will vary per build.
-  - Treat BB10-wide applicability as an **untested hypothesis, not a claim.**
+- **Requires pre-existing root** (raw write to the NVRAM partition). The NVRAM
+  weakness is therefore a defense-in-depth / integrity finding, not a remote or
+  privilege-escalation exploit.
+- **Confirmed on:** one BlackBerry Q10 (SQN100-3), Qualcomm MSM8960, one SBL2
+  build. Exact record keys, value semantics and SBL2 offsets vary per build.
+- The NVRAM-CRC weakness *mechanism* (SBL2 trusting NVRAM by CRC only, running
+  before any OS-level NVRAM signature enforcement) is plausibly shared across
+  MSM8960-based BB10 devices, but this is an **untested hypothesis, not a
+  claim**.
+- The headline negative result — factory flag alone does **not** boot an
+  unsigned OS — is **demonstrated live on this device**.
 
 ## Ethics / responsible use
 
-This was done on hardware I own, to understand and document its boot security.
-Do this only on devices you own. Modifying boot-critical storage can
-permanently brick a device. Nothing here is a tool for attacking devices you do
-not control — it requires root you already have.
+Done on hardware I own, to understand and document its boot security. Do this
+only on devices you own. Modifying boot-critical storage can permanently brick a
+device (it took a full stock reflash to recover after each failed test). Nothing
+here is a tool for attacking devices you do not control: it requires root you
+already have, and its main conclusion is that the OS signature **holds**.
 
 ## What is intentionally NOT included
 
 To protect the device and its owner, this repository does **not** contain: the
 NVRAM dump or any of its contents, any cryptographic keys, any device
 identifiers (IMEI, serial numbers, PINs), calibration data, or access
-credentials. Only the mechanism, the record format, the CRC construction, and
-the control-flow analysis are documented.
+credentials. Only the mechanism, the record format, the CRC construction, the
+control-flow analysis, the live-test outcome, and the methodology are
+documented.
